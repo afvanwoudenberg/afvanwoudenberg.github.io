@@ -2,6 +2,7 @@
   {
     "listing": "/index.html",
     "items": [
+      "/posts/concrete-poetry/index.html",
       "/posts/hanzi-confusion/index.html",
       "/posts/the-wolf-goat-and-cabbage-problem/index.html",
       "/posts/solving-takuzu-puzzles-with-sql/index.html",

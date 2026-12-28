@@ -1,0 +1,688 @@
+---
+title: "Concrete Poetry"
+description: "Creating Concrete Poetry Using LLMs."
+author: "Aswin van Woudenberg"
+date: "2026-12-28"
+categories: [programming, python, art, llm]
+toc: true
+---
+
+[Concrete poetry](https://en.wikipedia.org/wiki/Concrete_poetry) is poetry where the layout and typography matter as much as the words. The movement took off in the 1950s with poets like [Eugen Gomringer](https://en.wikipedia.org/wiki/Eugen_Gomringer). It grew out of an older tradition: [shape poetry](https://en.wikipedia.org/wiki/Calligram), where the words are arranged to form a picture of what the poem is about. The examples in this post are shape poems. I'll call them concrete poetry anyway, because that's the more common name.
+
+A famous early example is the Mouse's Tale from [Lewis Carroll](https://en.wikipedia.org/wiki/Lewis_Carroll)'s [Alice's Adventures in Wonderland](https://en.wikipedia.org/wiki/Alice%27s_Adventures_in_Wonderland) (1865). The Mouse says he has a long and sad tale to tell. Alice looks at his tail and thinks he's talking about that. As she listens, she imagines the story in the shape of a tail.
+
+![Mouse's Tale](mouses-tale.jpg)
+
+The joke works because _tale_ and _tail_ sound the same.
+
+Here are two more examples by [John Hollander](https://en.wikipedia.org/wiki/John_Hollander), an American poet and literary critic. _Swan and Shadow_ is from his 1969 collection _Types of Shape_. It describes a swan at dusk and its reflection in the water.
+
+![Swan and Shadow](swan-and-shadow.png)
+
+_Kitty_ uses the same pun as Carroll's poem. Its last words, "and end our tale", sit at the end of the cat's tail.
+
+![Kitty](kitty.jpg)
+
+This type of poem is hard to write. Every line has to have the right length, or the shape falls apart. That got me wondering how well an LLM would do.
+
+## A workout for LLMs
+
+You may have heard that Large Language Models (LLMs) struggle to count the r's in _strawberry_.
+
+![](strawberry.jpg)
+
+The cause is [tokenization](https://en.wikipedia.org/wiki/Large_language_model#Tokenization). An LLM doesn't read letters. The text is split into tokens, which are chunks from a fixed vocabulary, and the model only sees the IDs of those chunks. Depending on the tokenizer, _strawberry_ might become something like `straw` and `berry`. The model has no direct view of the letters inside a token. It learns about spelling indirectly, from its training data. To count letters reliably, it has to spell the word out first or write code. Newer models often get this particular question right. They have either seen it before or they reason before answering.
+
+The same limitation applies to word length. A model doesn't directly know how many characters a word has. Concrete poetry needs exactly that, because a line that is one character too long or too short breaks the shape. The poem also has to make sense and preferably rhyme. That makes it a good test for an LLM.
+
+## Helping out the LLM
+
+An LLM can't see the layout of its own output, so asking it to write a poem in the shape of a dog won't work. Instead, we split the work. Code handles everything that has to do with shape and length. The LLM only has to write words that fit.
+
+This is the approach:
+
+1. Load an image and convert it to a grid of cells. Each cell is either part of the shape or part of the background.
+2. Find the horizontal runs of shape cells in every row. Each run is a _slot_ with a length in characters.
+3. Ask the LLM to write a poem about a given theme, where each slot contains text of exactly the right length.
+4. Check the answer. If some slots have the wrong length, send the errors back and ask for a fix. Repeat until the poem is valid.
+5. Place the text in the grid and print it.
+
+Because we print in a [monospaced font](https://en.wikipedia.org/wiki/Monospaced_font), every character is equally wide, so the text lines up and takes the shape of the image.
+
+## Import dependencies
+
+We use [NumPy](https://numpy.org/) and [Pillow](https://python-pillow.org/) to process the image. The `openai` package is the client for the LLM. Despite its name, it works with any provider that offers an OpenAI-compatible API. [python-dotenv](https://github.com/theskumar/python-dotenv) loads settings from a `.env` file. The standard library gives us `re` for parsing and `itertools.groupby` for finding runs of cells.
+
+```{python}
+import os
+import re
+import time
+import numpy as np
+from itertools import groupby
+from PIL import Image
+from openai import OpenAI
+
+from dotenv import load_dotenv
+load_dotenv()
+```
+
+## Provider settings
+
+The code works with any OpenAI-compatible API. By default it uses [Google Gemini](https://ai.google.dev/gemini-api/docs/openai) through its OpenAI-compatible endpoint. To use another provider, set `API_KEY`, `BASE_URL` and `MODEL` in a `.env` file or as environment variables. The API key is required. The other two have defaults.
+
+```{.python}
+API_KEY = os.getenv("API_KEY")
+BASE_URL = os.getenv("BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai/")  # default: Google Gemini
+MODEL = os.getenv("MODEL", "gemini-3.8-flash")
+
+if not API_KEY:
+    raise ValueError(
+        "API_KEY not found. "
+        "Please set it in your .env file or as an environment variable."
+    )
+```
+
+## Helper functions
+
+The helpers fall into two groups. The first turns an image into a grid. The second parses and checks the answer from the LLM and renders the poem.
+
+### Find the Otsu threshold
+
+To decide which pixels belong to the shape, we convert the grayscale image to black and white. A fixed threshold like 128 doesn't work well, because images differ in brightness and contrast. [Otsu's method](https://en.wikipedia.org/wiki/Otsu%27s_method) picks the threshold automatically. It tries every possible threshold and keeps the one that best separates the pixels into a dark and a light class. "Best" means the largest variance between the two classes.
+
+In the code, `w0` and `w1` are the fractions of pixels in the dark and the light class. `mu0` and `mu1` are their mean gray levels. The between-class variance is `w0 * w1 * (mu0 - mu1) ** 2`.
+
+```{python}
+def otsu_threshold(image: np.ndarray) -> int:
+    """Find optimal threshold using Otsu's method."""
+    hist, _ = np.histogram(image.ravel(), 256, [0, 256])
+    hist = hist.astype(float) / hist.sum()
+    
+    max_variance = 0
+    threshold = 0
+    
+    for t in range(1, 256):
+        w0 = hist[:t].sum()
+        w1 = hist[t:].sum()
+        
+        if w0 == 0 or w1 == 0:
+            continue
+        
+        mu0 = np.arange(0, t) @ hist[:t] / w0 if w0 > 0 else 0
+        mu1 = np.arange(t, 256) @ hist[t:] / w1 if w1 > 0 else 0
+        
+        variance = w0 * w1 * (mu0 - mu1) ** 2
+        if variance > max_variance:
+            max_variance = variance
+            threshold = t
+    
+    return threshold
+```
+
+### Resize image and convert to grid
+
+This function turns an image into a grid of booleans, where `True` means that a letter goes in that cell. It does the following:
+
+* Images with transparency are placed on a white background. Transparent PNGs often store the shape in the alpha channel, and this makes sure it isn't lost.
+* The image is converted to grayscale and resized to `width` columns. Characters are about twice as tall as they are wide, so the number of rows is halved to keep the proportions right.
+* Dark pixels (at or below the Otsu threshold) become the shape. If your image has a light shape on a dark background, set `invert` to `True`.
+* Rows without any shape cells are dropped, so the poem has no empty lines.
+```{python}
+def image_to_word_grid(image_path: str, width: int = 40, invert: bool = False) -> list[list[bool]]:
+    """Convert silhouette image to a boolean grid (True = letter goes here)."""
+    img = Image.open(image_path)
+    if img.mode in ("RGBA", "LA", "P"):
+        # Transparent PNGs keep the shape in the alpha channel; put them on white
+        img = img.convert("RGBA")
+        background = Image.new("RGBA", img.size, "white")
+        img = Image.alpha_composite(background, img)
+    img = img.convert("L")
+    
+    # Scale to desired width, accounting for character height being 2x the width
+    new_height = int(width * img.height / img.width / 2)
+    img = img.resize((width, new_height), Image.Resampling.LANCZOS)
+    
+    img_array = np.array(img)
+    
+    threshold = otsu_threshold(img_array)
+    binary = img_array <= threshold
+    
+    # invert param can be used to reverse for different image types
+    if invert:
+        binary = ~binary  # Flip foreground and background
+    
+    grid = []
+    
+    for row in binary:
+        black_count = int(np.sum(row))  # Count of True values to fill
+        if black_count > 0:  # Only add lines with content
+            grid.append(row.tolist())
+    
+    return grid
+```
+
+### Rendering a preview of the shape
+
+Before spending any API calls, we want to check that the shape looks right. This function prints the grid with `■` for shape cells and `·` for the background. It helps to tune `width` and `invert`.
+```{python}
+def render_ascii_preview(grid: list[list[bool]]) -> None:
+    """Render grid as ASCII preview."""
+    lines = []
+    for row in grid:
+        lines.append(''.join('■' if cell else '·' for cell in row))
+    print('\n'.join(lines))
+```
+
+### Parsing and verifying the LLMs output
+
+Three functions handle the LLM's answer:
+
+* `get_slots` finds the slots. For each row, `groupby` splits the cells into runs of equal values. Every run of shape cells is a slot, and its length is the number of cells. Slots are numbered in reading order: top to bottom, left to right.
+* `parse_slots` reads the answer. We ask for lines like `3: cat`, but the parser also accepts `3. cat` and `3) cat`. It strips quotes and backticks, and it ignores any other text the model adds.
+* `validate_slots` is strict. Every slot must be present, contain only letters and single spaces, and have exactly the right length. A slot can hold several words, as long as they are separated by single spaces. It returns a list of error messages that is written so we can send it straight back to the LLM.
+```{python}
+def get_slots(grid: list[list[bool]]) -> list[int]:
+    """One slot per horizontal run of filled cells, in reading order."""
+    return [
+        sum(1 for _ in group)
+        for row in grid
+        for filled, group in groupby(row)
+        if filled
+    ]
+
+SLOT_PATTERN = re.compile(r"^[A-Za-z]+( [A-Za-z]+)*$")  # letters, single spaces, no leading/trailing space
+
+def parse_slots(text: str, n_slots: int) -> dict[int, str]:
+    """Parse lines like '3: cat' into {3: 'cat'}."""
+    found = {}
+    for line in text.splitlines():
+        m = re.match(r"^\s*(\d+)\s*[:.)]\s?(.*?)\s*$", line)
+        if m and 1 <= int(m.group(1)) <= n_slots:
+            found[int(m.group(1))] = m.group(2).strip('"\'` ')
+    return found
+
+def validate_slots(parsed: dict[int, str], slots: list[int]) -> list[str]:
+    """Return a list of problems (empty list = valid)."""
+    errors = []
+    for i, n in enumerate(slots, start=1):
+        text = parsed.get(i)
+        if text is None:
+            errors.append(f"Slot {i}: missing (needs exactly {n} characters)")
+        elif not SLOT_PATTERN.match(text):
+            errors.append(f"Slot {i}: '{text}' must contain only letters and single spaces between words")
+        elif len(text) != n:
+            errors.append(f"Slot {i}: '{text}' is {len(text)} characters, needs exactly {n}")
+    return errors
+```
+
+### Showing the result
+
+To render the poem, we walk through the grid in the same way as `get_slots`, so the numbering matches. For each run of shape cells we insert the text of the next slot. For each run of background cells we insert spaces. Trailing whitespace is removed. The assertion checks that every slot has the right length.
+```{python}
+def render_concrete_poem(grid: list[list[bool]], parsed: dict[int, str]) -> None:
+    """Place validated slot texts into the silhouette grid."""
+    slot_no = 0
+    lines = []
+    for row in grid:
+        parts = []
+        for filled, group in groupby(row):
+            span = sum(1 for _ in group)
+            if filled:
+                slot_no += 1
+                text = parsed[slot_no]
+                assert len(text) == span, f"slot {slot_no}: {text!r} != {span}"
+                parts.append(text)
+            else:
+                parts.append(" " * span)
+        lines.append("".join(parts).rstrip())
+    print("\n".join(lines))
+```
+
+## Main function
+
+`generate_concrete_poem` ties everything together: it loads the image, builds the slots, prompts the model, and keeps asking until the poem is valid. These are the choices behind it:
+
+* **The prompt states the rules explicitly.** It gives the number of slots and the exact length of each one. It says that spaces count as characters, since a model might otherwise only count letters. Slots may contain several words, with `"spoon fed" = 9 characters` as an example.
+* **Only letters and single spaces are allowed.** No punctuation or digits. This keeps the length of a slot unambiguous and easy to check. Because there is no punctuation, the prompt asks for a capital letter at the start of each sentence, so the poem stays readable.
+* **The answer format is fixed.** `<number>: <text>` on one line per slot makes the output easy to parse.
+* **Validation errors go back to the model.** After a failed attempt, we add the model's answer and the list of errors to the conversation. The errors say how long the text is and how long it should be. We ask for all lines again instead of just the wrong ones. This keeps the format the same on every attempt and lets the model change neighbouring slots if the poem needs it.
+* **`thinking` sets the reasoning effort.** It is passed on as `reasoning_effort`. More reasoning is slower and uses more tokens. Which levels are supported depends on the model and the provider.
+* **`debug` prints the intermediate steps.** That includes the shape preview, the prompt, and the follow-up prompts.
+* **`max_retries` limits the number of attempts.** If no valid poem is found by then, the function gives up.
+```{.python}
+THINKING_LEVELS = {"none", "minimal", "low", "medium", "high", "xhigh"}
+
+def generate_concrete_poem(
+    image_path: str,
+    theme: str,
+    model: str = MODEL,
+    width: int = 15,
+    invert: bool = False,
+    max_retries: int = 25,
+    thinking: str = "medium",
+    debug: bool = False,
+) -> None:
+    """Generate and print a concrete poem.
+
+    Validation errors are sent back to the model until the poem fits or max_retries is reached.
+    thinking: reasoning effort ("none", "minimal", "low", "medium", "high", "xhigh"; support depends on the model).
+    debug: also print the steps, the shape preview, the prompt and the follow-up prompts.
+    """
+    def log(*args):
+        if debug:
+            print(*args)
+
+    thinking = thinking.lower()
+    if thinking not in THINKING_LEVELS:
+        raise ValueError(f"thinking must be one of {sorted(THINKING_LEVELS)}, got {thinking!r}")
+
+    log(f"Loading image from {image_path}")
+    grid = image_to_word_grid(image_path, width=width, invert=invert)
+    slots = get_slots(grid)
+    if debug:
+        render_ascii_preview(grid)
+    log(f"\n{len(slots)} slots to fill.")
+
+    log(f"\nConnecting to {BASE_URL} (model: {model}, thinking: {thinking})...")
+    client = OpenAI(api_key=API_KEY, base_url=BASE_URL)
+
+    slot_list = "\n".join(f"{i}: {n} characters" for i, n in enumerate(slots, start=1))
+    prompt = f"""Write a poem about: {theme}
+
+The poem is split into {len(slots)} numbered slots. Each slot must contain text of EXACTLY the given number of characters (letters and spaces both count).
+Rules:
+- Only letters and single spaces. No punctuation, digits, or double spaces.
+- No leading or trailing space in a slot.
+- A slot may contain one word or several words separated by single spaces ("spoon fed" = 9 characters).
+- Read in order, the slots should form a coherent poem.
+
+Slots:
+{slot_list}
+
+Answer with exactly {len(slots)} lines in the format "<number>: <text>" and nothing else.
+
+In addition, please ensure the following:
+- The first letter of each new sentence should be capitalized.
+- Make it rhyme if possible."""
+
+    messages = [{"role": "user", "content": prompt}]
+    log(f"\nGenerating poem (max {max_retries} attempts)...")
+    log(f"\n--- Prompt ---\n{prompt}\n--------------")
+
+    attempt = 0
+    errors = []
+    while attempt < max_retries:
+        try:
+            reply = client.chat.completions.create(
+                model=model,
+                messages=messages,
+                reasoning_effort=thinking,
+            )
+        except Exception as e:
+            if "503" in str(e) or "UNAVAILABLE" in str(e) or "429" in str(e):
+                time.sleep(5)
+                continue
+            raise
+        attempt += 1
+        answer = reply.choices[0].message.content or ""
+        parsed = parse_slots(answer, len(slots))
+        errors = validate_slots(parsed, slots)
+        if not errors:
+            log(f"\nValid poem on attempt {attempt}\n")
+            render_concrete_poem(grid, parsed)
+            return
+
+        log(f"\nAttempt {attempt}: {len(errors)} of {len(slots)} slots wrong")
+        feedback = (
+            "These slots are wrong:\n" + "\n".join(errors)
+            + "\n\nCount characters carefully (spaces count). Resend ALL "
+            + f"{len(slots)} lines in the format \"<number>: <text>\", fixing the wrong slots."
+        )
+        log(f"\n--- Follow-up prompt ---\n{feedback}\n------------------------")
+        messages.append({"role": "assistant", "content": answer})
+        messages.append({"role": "user", "content": feedback})
+
+    print(f"No poem could be created after {max_retries} attempts.")
+```
+
+## Generating a concrete poem
+
+![](dog.jpg)
+
+To see how this works, we first generate a poem about a dog with a low thinking budget. With little reasoning, the model will likely make mistakes, so we can see the feedback loop in action. The code retries until it gets a valid poem or reaches the maximum number of attempts.
+
+We set `debug` to `True` to see all the steps and the prompts sent to the LLM. We use a `width` of 60, which gives a shape with enough detail and 42 slots to fill.
+
+```{.python}
+image_path = "dog.jpg"
+theme = "dog, a loyal companion with a wagging tail and a heart full of love"
+
+generate_concrete_poem(
+    image_path=image_path,
+    theme=theme,
+    width=60,
+    max_retries=15,
+    thinking="low",
+    debug=True,
+)
+```
+
+```{python}
+#| echo: false
+print("""
+Loading image from dog.jpg
+·············································■■■■···········
+···········································■■■■■■■■·········
+··········································■■■■■■■■■■■■■■····
+·········································■■■■■■■■■■■■■■■····
+······■■································■■■■■■■■■···········
+·······■■■····························■■■■■■■■■■············
+·········■■■■■■···■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■············
+···············■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■············
+···············■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■············
+···············■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■············
+···············■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■·············
+···············■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■··············
+···············■■■■■■■■■■■······■■■■■■■■■■■■■···············
+···············■■■■■■■■■■··············■■■■■■···············
+···············■■■■■■■■■···············■■■■■■···············
+··············■■■■·■■■·················■■■■■■···············
+············■■■■···■■···················■■·■■···············
+············■■·····■■···················■■·■■···············
+············■■·····■■···················■■·■■···············
+···········■■■·····■■■■··················■■·■■■·············
+············■■■··························■■■················
+
+42 slots to fill.
+
+Connecting to https://generativelanguage.googleapis.com/v1beta/openai/ (model: gemini-3.8-flash, thinking: low)...
+
+Generating poem (max 15 attempts)...
+
+--- Prompt ---
+Write a poem about: dog, a loyal companion with a wagging tail and a heart full of love
+
+The poem is split into 42 numbered slots. Each slot must contain text of EXACTLY the given number of characters (letters and spaces both count).
+Rules:
+- Only letters and single spaces. No punctuation, digits, or double spaces.
+- No leading or trailing space in a slot.
+- A slot may contain one word or several words separated by single spaces ("spoon fed" = 9 characters).
+- Read in order, the slots should form a coherent poem.
+
+Slots:
+1: 4 characters
+2: 8 characters
+3: 14 characters
+4: 15 characters
+5: 2 characters
+6: 9 characters
+7: 3 characters
+8: 10 characters
+9: 6 characters
+10: 30 characters
+11: 33 characters
+12: 33 characters
+13: 33 characters
+14: 32 characters
+15: 31 characters
+16: 11 characters
+17: 13 characters
+18: 10 characters
+19: 6 characters
+20: 9 characters
+21: 6 characters
+22: 4 characters
+23: 3 characters
+24: 6 characters
+25: 4 characters
+26: 2 characters
+27: 2 characters
+28: 2 characters
+29: 2 characters
+30: 2 characters
+31: 2 characters
+32: 2 characters
+33: 2 characters
+34: 2 characters
+35: 2 characters
+36: 2 characters
+37: 3 characters
+38: 4 characters
+39: 2 characters
+40: 3 characters
+41: 3 characters
+42: 3 characters
+
+Answer with exactly 42 lines in the format "<number>: <text>" and nothing else.
+
+In addition, please ensure the following:
+- The first letter of each new sentence should be capitalized.
+- Make it rhyme if possible.
+--------------
+
+Attempt 1: 9 of 42 slots wrong
+
+--- Follow-up prompt ---
+These slots are wrong:
+Slot 9: 'path in' is 7 characters, needs exactly 6
+Slot 11: 'and sweet delight a loyal friend' is 32 characters, needs exactly 33
+Slot 12: 'who stays right close until dark' is 32 characters, needs exactly 33
+Slot 13: 'night always ready to chase a ball' is 34 characters, needs exactly 33
+Slot 14: 'and run around with happy cheer' is 31 characters, needs exactly 32
+Slot 15: 'bring boundless joy year by year' is 32 characters, needs exactly 31
+Slot 16: 'True devotion' is 13 characters, needs exactly 11
+Slot 33: 'run' is 3 characters, needs exactly 2
+Slot 35: 'jog' is 3 characters, needs exactly 2
+
+Count characters carefully (spaces count). Resend ALL 42 lines in the format "<number>: <text>", fixing the wrong slots.
+------------------------
+
+Attempt 2: 2 of 42 slots wrong
+
+--- Follow-up prompt ---
+These slots are wrong:
+Slot 15: 'bring pure wonder year by year' is 30 characters, needs exactly 31
+Slot 16: 'Pure devotion' is 13 characters, needs exactly 11
+
+Count characters carefully (spaces count). Resend ALL 42 lines in the format "<number>: <text>", fixing the wrong slots.
+------------------------
+
+Attempt 3: 1 of 42 slots wrong
+
+--- Follow-up prompt ---
+These slots are wrong:
+Slot 16: 'True loyal' is 10 characters, needs exactly 11
+
+Count characters carefully (spaces count). Resend ALL 42 lines in the format "<number>: <text>", fixing the wrong slots.
+------------------------
+
+Valid poem on attempt 4
+
+                                             Soft
+                                           warm fur
+                                          and happy bark
+                                         greet you after
+      no                                long wait
+       You                            walk along
+         a path   in the park with boundless joy
+               and sweet delight my loyal friend
+               who stays right close until night
+               comes always eager to chase a toy
+               and run around with golden cheer
+               brings pure wonder year by year
+               Truly loyal      shines in eye
+               never cold              or shy
+               Good tail               swings
+              fast and                 strong
+            glad   we                   go on
+            we     go                   so we
+            do     we                   go to
+           our     home                  my pup
+            pup                          dog
+""")
+```
+
+The output starts with the shape preview and the number of slots. Then it shows the prompt. The slot list in the prompt is the only information the model gets about the shape.
+
+The first answer had 9 of 42 slots wrong. The follow-up prompt lists each error, for example `Slot 16: 'True devotion' is 13 characters, needs exactly 11`. The second answer had 2 errors, the third had 1, and the fourth was valid. The model is never far off, usually by one or two characters, but it rarely gets everything right at once.
+
+The poem is mostly coherent and some lines rhyme. It is weakest where the slots are short. The legs of the dog are 2 to 4 characters wide, so the text there is a string of small fragments.
+
+## Letting the LLM do its thing with a bit more thinking budget
+
+That took four attempts. With more reasoning, the model can count characters before it answers. This costs more tokens per call, but it should need fewer corrections. We use `medium` thinking and turn `debug` off, so this time we only see the final poem.
+
+```{.python}
+image_path = "dog.jpg"
+theme = "dog, a loyal companion with a wagging tail and a heart full of love"
+
+generate_concrete_poem(
+    image_path=image_path,
+    theme=theme,
+    width=60,
+    max_retries=15,
+    thinking="medium",
+    debug=False,
+)
+```
+
+```{python}
+#| echo: false
+print("""
+                                             Soft
+                                           paws run
+                                          across the rug
+                                         for one big hug
+      on                                fine days
+       and                            dark times
+         always   He is a loyal dog so very dear
+               who brings each day a happy cheer
+               He wags his tail and runs to play
+               with love to brighten up each day
+               His eyes are shining very bright
+               a joyful and most welcome sight
+               Always true      to me and you
+               he circles              around
+               upon this               ground
+              with joy                 shared
+            anew   He                   is by
+            me     as                   we go
+            on     to                   be my
+           boy     full                  of fun
+            and                          joy
+""")
+```
+
+The poem reads better this time. It has clear rhymes (rug/hug, play/day, bright/sight, around/ground), and the short slots still read as fragments in the legs.
+
+## Some more examples
+
+The image determines the shape and the theme determines the content. Both can be anything.
+
+### Duolingo owl
+
+The first example is the Duolingo owl. We use a `width` of 80 for more detail.
+
+![](duolingo.jpg)
+
+```{.python}
+image_path = "duolingo.jpg"
+theme = "the Duolingo owl, that gives me nightmares and anxiety about losing my streak, but does not help me learn languages."
+
+generate_concrete_poem(
+    image_path=image_path,
+    theme=theme,
+    width=80,
+    max_retries=15,
+    thinking="medium",
+    debug=False,
+)
+```
+
+```{python}
+#| echo: false
+print("""
+                           An owl              of woe
+                         that green bird is my dark foe
+                         He gives me such fearful dread
+                         while terror visits my own bed
+                         That       dreadful       bird
+                         and    his  streak   can  make
+                         you   just  shriek while   you
+                         can   only  squeak  with  each
+                         lost       language       word
+                        I practice every day all in vain
+                       with zero real fluency in my brain
+                      The green bird brings me such fright
+                     with terrible nightmares late at night
+                    I worry that my golden streak will break
+                   and cruel anxiety keeps my poor soul awake
+                   This owl can never help me speak  Each day
+                              my skills grow weak
+                                and words decay
+                                in deep  dismay
+""")
+```
+
+The Otsu threshold maps the dark green of the body and the pupils to text. The light green face and the white of the eyes become background. That's why the rows in the middle of the poem have wide gaps between the words. The rhymes are mostly intact (foe/woe, dread/bed, vain/brain, fright/night).
+
+### Apple
+
+The Apple logo has a leaf and a bite, which are small details at this width.
+![](apple.jpg)
+
+```{.python}
+image_path = "apple.jpg"
+theme = "apple computers and with their sleek design that is overpriced and adds to landfill with their planned obsolescence"
+
+generate_concrete_poem(
+    image_path=image_path,
+    theme=theme,
+    width=80,
+    max_retries=15,
+    thinking="medium",
+    debug=False,
+)
+```
+
+```{python}
+#| echo: false
+print("""
+                                             Cold
+                                          chrome
+                                         designs
+                                        inspire
+                                        They
+                               sell          desire
+                           Yet costs rise beyond belief
+                         and bring the buyer empty grief
+                       New updates force a fatal stall
+                       until the fragile systems fall
+                      The sealed frame defies repair
+                      and leaves the user in despair
+                      You must return into the store
+                      to spend a fortune needing more
+                       The old computer turns to waste
+                       and gets discarded in great haste
+                        Huge piles now choke the landfill
+                         where broken pieces linger still
+                          We pay a high and foolish cost
+                           until all daily use is lost
+                             We placed too much trust
+                               to end       in rust
+""")
+```
+
+As with the dog, the narrow parts (here the leaf at the top) produce short fragments. The body of the apple has room for long lines, and the rhymes come through (belief/grief, stall/fall, repair/despair, landfill/still).
+
+## Conclusion
+
+The LLM rarely gets the lengths right on the first try. It is usually off by one or two characters. Exact error messages are enough to fix this in a few rounds, and more thinking budget reduces the number of rounds needed. Short slots are the hardest to fill and give the least coherent text. Wide shapes with large filled areas work best.
+
+There are some things you could try yourself: other shapes, other themes, a different `width`, or other models. 
+
+## Try it yourself
+
+If you want to try to make one yourself, you can find the code as a GitHub Gist. Use an image with a dark shape on a light background, or set `invert` to `True` for the opposite.
+
+<a target="_blank" href="https://gist.github.com/afvanwoudenberg/8e1ecba64c58841b245b34b5e75e392f">![GitHub](https://shields.io/badge/-View%20as%20Gist-grey.svg?logo=github&style=flat&logoColor=white&labelColor=black)</a>
